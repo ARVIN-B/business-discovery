@@ -137,6 +137,21 @@ class JobStore:
                     created_at REAL NOT NULL,
                     PRIMARY KEY(job_id, decision_id)
                 );
+                CREATE TABLE IF NOT EXISTS job_failures (
+                    failure_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    failure_number INTEGER NOT NULL,
+                    stage TEXT NOT NULL,
+                    error TEXT NOT NULL,
+                    retry_at REAL,
+                    created_at REAL NOT NULL,
+                    UNIQUE(job_id, failure_number)
+                );
+                CREATE INDEX IF NOT EXISTS idx_job_failures_job ON job_failures(job_id, failure_number);
+                CREATE TABLE IF NOT EXISTS service_state (
+                    key TEXT PRIMARY KEY,
+                    value REAL NOT NULL
+                );
                 """
             )
             self._migrate_legacy_jobs(connection)
@@ -535,6 +550,105 @@ class JobStore:
         finally:
             connection.close()
 
+    def next_queued_job(self, now: float | None = None) -> str | None:
+        now = time.time() if now is None else float(now)
+        with self._db() as connection:
+            row = connection.execute(
+                """SELECT job_id FROM jobs WHERE status='queued'
+                   AND (json_extract(state_json,'$.retry_at') IS NULL OR json_extract(state_json,'$.retry_at')<=?)
+                   ORDER BY created_at,job_id LIMIT 1""", (now,),
+            ).fetchone()
+        return str(row["job_id"]) if row else None
+
+    def queued_job_wait_seconds(self, now: float | None = None, ceiling: float = 30.0) -> float:
+        now = time.time() if now is None else float(now)
+        with self._db() as connection:
+            row = connection.execute(
+                """SELECT MIN(json_extract(state_json,'$.retry_at')) AS retry_at FROM jobs
+                   WHERE status='queued' AND json_extract(state_json,'$.retry_at')>?""", (now,),
+            ).fetchone()
+        retry_at = row["retry_at"] if row else None
+        return min(max(0.1, float(retry_at) - now), max(0.1, ceiling)) if retry_at is not None else ceiling
+
+    def reserve_search_slot(self, interval_seconds: float) -> float:
+        """Reserve a global, restart-persistent SearXNG request slot."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            now = time.time()
+            row = connection.execute("SELECT value FROM service_state WHERE key='searxng_next_request_at'").fetchone()
+            slot = max(now, float(row["value"]) if row else now)
+            connection.execute(
+                "INSERT INTO service_state(key,value) VALUES('searxng_next_request_at',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (slot + max(0.0, interval_seconds),),
+            )
+            connection.commit()
+            return slot
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def auto_record_failure(self, job_id: str, stage: str, error: str, *, max_failures: int = 3,
+                            retry_delay_seconds: float = 5.0) -> dict:
+        """Durably count a recoverable job failure and either queue a retry or stop after three."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT status,state_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            state = json.loads(row["state_json"])
+            if row["status"] in TERMINAL:
+                connection.commit()
+                return {"terminal": True, "failure_count": int(state.get("failure_count", 0))}
+            failure_count = int(state.get("failure_count", 0)) + 1
+            now = time.time()
+            terminal = failure_count >= max(1, int(max_failures))
+            retry_at = None if terminal else now + max(0.1, float(retry_delay_seconds))
+            error = str(error)[:1000]
+            state.update({"failure_count": failure_count, "last_error": error,
+                          "last_failure_stage": stage[:80], "last_checkpoint_at": now,
+                          "retry_stage": stage[:80], "retry_at": retry_at})
+            if terminal:
+                state.update({"status": "stopped", "current_stage": "stopped", "current_phase": "stopped",
+                              "completion_reason": "failure_limit", "stop_requested": True})
+                status = "stopped"
+                connection.execute(
+                    "UPDATE job_urls SET status='interrupted',last_error=?,retry_at=NULL WHERE job_id=? AND status='processing'",
+                    (error, job_id),
+                )
+            else:
+                state["status"] = "queued"
+                status = "queued"
+            connection.execute(
+                "INSERT INTO job_failures(job_id,failure_number,stage,error,retry_at,created_at) VALUES(?,?,?,?,?,?)",
+                (job_id, failure_count, stage[:80], error, retry_at, now),
+            )
+            connection.execute("UPDATE jobs SET status=?,state_json=?,updated_at=?,expires_at=? WHERE job_id=?",
+                               (status, self._json(state), now, now + self.retention_seconds if terminal else now + self.retention_seconds, job_id))
+            self._append_event(connection, job_id, "warning", {
+                "stage": stage[:80], "message": error, "failure_count": failure_count,
+                "failure_limit": max_failures, "retry_at": retry_at,
+            })
+            if terminal:
+                self._append_event(connection, job_id, "job_stopped", {
+                    "job_id": job_id, "status": "stopped", "reason": "failure_limit",
+                    "failure_count": failure_count, "last_error": error,
+                })
+            else:
+                self._append_event(connection, job_id, "job_retry_scheduled", {
+                    "failure_count": failure_count, "retry_at": retry_at, "stage": stage[:80],
+                })
+            connection.commit()
+            return {"terminal": terminal, "failure_count": failure_count, "retry_at": retry_at}
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def claim(self, job_id: str) -> bool:
         connection = self._connect()
         try:
@@ -552,6 +666,8 @@ class JobStore:
                 connection.commit()
                 return False
             state["status"] = "running"
+            if float(state.get("retry_at", 0) or 0) <= time.time():
+                state.pop("retry_at", None)
             resumed_stage = state.get("resume_stage")
             if int(state.get("job_model_version", 3)) < 4:
                 state["current_stage"] = "preparing"
@@ -1441,6 +1557,18 @@ class JobStore:
             connection.execute("UPDATE jobs SET updated_at=? WHERE job_id=?", (now, job_id))
             connection.execute("COMMIT")
 
+    def auto_clear_firecrawl_job(self, job_id: str, url: str) -> None:
+        """Drop a remotely cancelled crawl so a memory-throttled URL can restart safely."""
+        with self._db() as connection:
+            now = time.time()
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE job_urls SET firecrawl_job_id=NULL,firecrawl_next_url=NULL,firecrawl_page_offset=0,pages_processed=0 WHERE job_id=? AND url=?",
+                (job_id, url),
+            )
+            connection.execute("UPDATE jobs SET updated_at=? WHERE job_id=?", (now, job_id))
+            connection.execute("COMMIT")
+
     def auto_set_firecrawl_cursor(self, job_id: str, url: str, next_url: str | None, page_offset: int,
                                   page_completed: bool = False) -> None:
         with self._db() as connection:
@@ -1486,6 +1614,16 @@ class JobStore:
                     "candidate_url": candidate_url, "batch_number": url_row["batch_number"],
                     "successful_results": state["result_count"],
                 })
+                target = state.get("requested_count")
+                if target is not None and state["result_count"] >= int(target):
+                    state["goal_reached"] = True
+                    state["current_stage"] = "stopping"
+                    state["current_phase"] = "stopping"
+                    connection.execute("UPDATE jobs SET state_json=?,updated_at=? WHERE job_id=?",
+                                       (self._json(state), time.time(), job_id))
+                    self._append_event(connection, job_id, "target_reached", {
+                        "target_count": int(target), "successful_results": state["result_count"],
+                    })
             connection.commit()
             return inserted
         except Exception:
@@ -1631,6 +1769,41 @@ class JobStore:
         finally:
             connection.close()
 
+    def auto_defer_for_memory(self, job_id: str, snapshot: dict, minimum_delay: float = 15.0,
+                              maximum_delay: float = 300.0) -> float:
+        """Return a pressured job to the durable queue with bounded exponential backoff."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT status,state_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            state = json.loads(row["state_json"])
+            if row["status"] in TERMINAL or state.get("stop_requested"):
+                connection.commit()
+                return 0.0
+            previous = float(state.get("memory_backoff_seconds", 0) or 0)
+            delay = min(maximum_delay, max(minimum_delay, previous * 2 if previous else minimum_delay))
+            retry_at = time.time() + delay
+            now = time.time()
+            state.update({"status": "queued", "retry_at": retry_at, "memory_backoff_seconds": delay,
+                          "memory_pause": {**(state.get("memory_pause") or {}), "snapshot": snapshot,
+                                           "retry_at": retry_at, "backoff_seconds": delay},
+                          "last_checkpoint_at": now})
+            connection.execute("UPDATE jobs SET status='queued',state_json=?,updated_at=? WHERE job_id=?",
+                               (self._json(state), now, job_id))
+            self._append_event(connection, job_id, "memory_throttled", {
+                "current_stage": "paused_memory", "retry_at": retry_at,
+                "backoff_seconds": delay, "memory": snapshot,
+            })
+            connection.commit()
+            return retry_at
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def auto_resume_memory(self, job_id: str, snapshot: dict) -> bool:
         connection = self._connect()
         try:
@@ -1647,6 +1820,8 @@ class JobStore:
             stage = state.pop("resume_stage", "searching")
             state["current_stage"] = stage
             state["memory_pause"] = None
+            state.pop("retry_at", None)
+            state["memory_backoff_seconds"] = 0
             state["last_checkpoint_at"] = now
             connection.execute("UPDATE jobs SET state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
             batch_no = int(state.get("batch_number", 0))

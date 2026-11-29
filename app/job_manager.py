@@ -41,6 +41,7 @@ class JobManager:
         memory_guard: MemoryGuard | None = None,
         memory_check_interval: int = 15,
         automatic_jobs: bool = True,
+        search_min_interval_seconds: float = 12.0,
     ):
         self.store = store
         self.search_fn = search_fn
@@ -59,8 +60,12 @@ class JobManager:
         self.memory_guard = memory_guard or MemoryGuard()
         self.memory_check_interval = max(1, int(memory_check_interval))
         self.automatic_jobs = bool(automatic_jobs)
+        self.search_min_interval_seconds = max(1.0, float(search_min_interval_seconds))
         self.tasks: dict[str, asyncio.Task] = {}
         self.decision_events: dict[str, asyncio.Event] = {}
+        self.queue_wakeup = asyncio.Event()
+        self.queue_task: asyncio.Task | None = None
+        self.active_job_id: str | None = None
         self.cleanup_task: asyncio.Task | None = None
         self.site_semaphore: asyncio.Semaphore | None = None
         self.lock_file = None
@@ -81,8 +86,14 @@ class JobManager:
         self.stopping = False
         self.site_semaphore = asyncio.Semaphore(self.max_concurrent_sites)
         self.store.cleanup_expired()
-        for job_id in self.store.recover():
-            self._spawn(job_id)
+        recovered = self.store.recover()
+        if self.automatic_jobs:
+            self.queue_task = asyncio.create_task(self._automatic_queue_loop(), name="discovery-job-queue")
+            if recovered:
+                self.queue_wakeup.set()
+        else:
+            for job_id in recovered:
+                self._spawn(job_id)
         self.cleanup_task = asyncio.create_task(self._cleanup_loop(), name="job-cleanup")
 
     async def stop(self) -> None:
@@ -90,8 +101,14 @@ class JobManager:
         active = list(self.tasks.values())
         for job_id in list(self.tasks):
             self.decision_events.setdefault(job_id, asyncio.Event()).set()
+        if self.active_job_id:
+            self.decision_events.setdefault(self.active_job_id, asyncio.Event()).set()
         if active:
             await asyncio.gather(*active, return_exceptions=True)
+        if self.queue_task:
+            self.queue_task.cancel()
+            await asyncio.gather(self.queue_task, return_exceptions=True)
+            self.queue_task = None
         if self.cleanup_task:
             self.cleanup_task.cancel()
             await asyncio.gather(self.cleanup_task, return_exceptions=True)
@@ -113,6 +130,9 @@ class JobManager:
                 log.exception("Job cleanup failed")
 
     def _spawn(self, job_id: str) -> None:
+        if self.automatic_jobs:
+            self.queue_wakeup.set()
+            return
         existing = self.tasks.get(job_id)
         if existing and not existing.done():
             return
@@ -123,6 +143,28 @@ class JobManager:
         task = asyncio.create_task(self._run(job_id), name=f"discovery-{job_id}")
         self.tasks[job_id] = task
         task.add_done_callback(lambda finished: self.tasks.pop(job_id, None) if self.tasks.get(job_id) is finished else None)
+
+    async def _automatic_queue_loop(self) -> None:
+        """Run one durable job at a time; future retries do not block newer ready jobs."""
+        while not self.stopping:
+            self.queue_wakeup.clear()
+            job_id = self.store.next_queued_job()
+            if job_id:
+                self.active_job_id = job_id
+                try:
+                    await self._run(job_id)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    log.exception("Queued discovery worker failed for job %s", job_id)
+                finally:
+                    self.active_job_id = None
+                continue
+            wait_for = self.store.queued_job_wait_seconds(ceiling=30.0)
+            try:
+                await asyncio.wait_for(self.queue_wakeup.wait(), timeout=wait_for)
+            except asyncio.TimeoutError:
+                pass
 
     def _queries_for(self, keyword: str, province: str) -> list[str]:
         if self.search_queries_fn is not None:
@@ -238,6 +280,8 @@ class JobManager:
                     "next_search_page": state.get("query_states", {}).get(snapshot.get("current_query"), {}).get("next_page", 1),
                     "failed_url_count": snapshot.get("failed_url_count", 0),
                     "last_checkpoint_at": state.get("last_checkpoint_at"), "retry_at": state.get("retry_at", state.get("search_retry_at")),
+                    "failure_count": int(state.get("failure_count", 0)), "last_error": state.get("last_error"),
+                    "last_failure_stage": state.get("last_failure_stage"),
                     "memory_pause": state.get("memory_pause"), "search_exhausted": state.get("search_exhausted", False),
                     "reason": state.get("completion_reason"), "search_diagnostics": self.store._auto_search_summary(state),
                     "results": snapshot.get("results", []), "errors": state.get("errors", []),
@@ -304,6 +348,7 @@ class JobManager:
                 "batch_number", "batch_size", "reason", "search_diagnostics", "successful_results",
                 "total_unique_mobile_numbers", "discovered_page_count", "processed_page_count",
                 "successful_page_count", "results", "errors", "warnings", "last_checkpoint_at",
+                "failure_count", "last_error", "last_failure_stage",
             )}
         return {
             "schema_version": 2,
@@ -337,28 +382,18 @@ class JobManager:
         else:
             await self._run_legacy(job_id)
 
-    async def _memory_wait(self, job_id: str) -> bool:
-        """Pause durably under memory pressure; return True when stop/shutdown is requested."""
+    async def _defer_for_memory_pressure(self, job_id: str) -> bool:
+        """Persist the phase and throttle this job without blocking the global queue."""
         snapshot = self.memory_guard.snapshot()
+        if self.store.auto_stop_requested(job_id):
+            return True
+        current = self.store.get(job_id)
         if not snapshot.under_pressure:
-            current = self.store.get(job_id)
             if current and current["state"].get("current_stage") == "paused_memory":
                 self.store.auto_resume_memory(job_id, snapshot.as_dict())
-            return self.store.auto_stop_requested(job_id)
+            return False
         self.store.auto_pause_memory(job_id, snapshot.reason or "memory pressure", snapshot.as_dict())
-        while not self.stopping and not self.store.auto_stop_requested(job_id):
-            event = self.decision_events.setdefault(job_id, asyncio.Event())
-            event.clear()
-            if self.store.auto_stop_requested(job_id) or self.stopping:
-                break
-            try:
-                await asyncio.wait_for(event.wait(), timeout=self.memory_check_interval)
-            except asyncio.TimeoutError:
-                pass
-            snapshot = self.memory_guard.snapshot()
-            if not snapshot.under_pressure:
-                self.store.auto_resume_memory(job_id, snapshot.as_dict())
-                return False
+        self.store.auto_defer_for_memory(job_id, snapshot.as_dict(), minimum_delay=self.memory_check_interval)
         return True
 
     async def _wait_or_stop(self, job_id: str, seconds: float) -> bool:
@@ -375,20 +410,35 @@ class JobManager:
             pass
         return self.store.auto_stop_requested(job_id) or self.stopping
 
+    def _stop_requested(self, job_id: str) -> bool:
+        if self.stopping:
+            return True
+        record = self.store.get(job_id)
+        return bool(record and (record["state"].get("stop_requested") or record["state"].get("goal_reached")))
+
+    async def _wait_search_slot(self, job_id: str) -> bool:
+        slot = self.store.reserve_search_slot(self.search_min_interval_seconds)
+        delay = max(0.0, slot - time.time())
+        return await self._wait_or_stop(job_id, delay) if delay else self._stop_requested(job_id)
+
     async def _run_auto_job(self, job_id: str) -> None:
         try:
             if not self.store.claim(job_id):
                 return
             while not self.stopping:
                 snap = self.store.auto_snapshot(job_id, include_results=False)
-                if not snap or snap["status"] in TERMINAL:
+                if not snap or snap["status"] in TERMINAL or snap["status"] != "running":
                     return
                 state = snap["state"]
                 if state.get("stop_requested"):
                     self.store.auto_finish(job_id, "stopped", "stop_requested")
                     return
-                if await self._memory_wait(job_id):
-                    self.store.auto_finish(job_id, "stopped", "stop_requested")
+                if state.get("goal_reached"):
+                    self.store.auto_finish(job_id, "completed", "target_reached")
+                    return
+                if await self._defer_for_memory_pressure(job_id):
+                    if self.store.auto_stop_requested(job_id):
+                        self.store.auto_finish(job_id, "stopped", "stop_requested")
                     return
                 batch = self.store.auto_active_batch(job_id)
                 if batch and batch["status"] in {"ready", "crawling"}:
@@ -398,15 +448,19 @@ class JobManager:
                             async with self.site_semaphore:
                                 result = await self.process_incremental_fn(
                                     candidate, job_id, self.store, self.memory_guard,
-                                    lambda: self.store.auto_stop_requested(job_id),
+                                    lambda: self._stop_requested(job_id),
                                 )
                         else:
                             result = await self.process_fn(candidate, self.site_semaphore)
                             for record in self._records_for_url(candidate, result):
                                 self.store.auto_record_number(job_id, candidate["url"], record)
                         if result.get("paused_memory"):
-                            await self._memory_wait(job_id)
+                            await self._defer_for_memory_pressure(job_id)
                             continue
+                        latest = self.store.get(job_id)
+                        if latest and latest["state"].get("goal_reached"):
+                            self.store.auto_finish(job_id, "completed", "target_reached")
+                            return
                         if result.get("stopped") or self.store.auto_stop_requested(job_id):
                             self.store.auto_finish(job_id, "stopped", "stop_requested")
                             return
@@ -414,7 +468,10 @@ class JobManager:
                         if result.get("retry_at"):
                             self.store.auto_retry_url(job_id, candidate["url"], error or "transient crawl failure",
                                                      float(result["retry_at"]), result.get("diagnostics"))
-                            await self._wait_or_stop(job_id, max(0.1, float(result["retry_at"]) - time.time()))
+                            failure = self.store.auto_record_failure(job_id, "crawling", error or "transient crawl failure",
+                                retry_delay_seconds=max(1.0, float(result["retry_at"]) - time.time()))
+                            if failure["terminal"]:
+                                return
                             continue
                         self.store.auto_complete_url(job_id, candidate["url"], error,
                                                      permanent_failure=bool(result.get("permanent_failure")))
@@ -450,7 +507,9 @@ class JobManager:
             log.exception("Automatic discovery job %s failed", job_id)
             current = self.store.get(job_id)
             if current and current["status"] not in TERMINAL:
-                self.store.auto_finish(job_id, "failed", str(exc)[:500])
+                failure = self.store.auto_record_failure(job_id, "worker", str(exc), retry_delay_seconds=5)
+                if not failure["terminal"]:
+                    self.queue_wakeup.set()
 
     async def _auto_search_one_page(self, job_id: str) -> None:
         snap = self.store.auto_snapshot(job_id)
@@ -491,10 +550,31 @@ class JobManager:
             return False
 
         try:
-            await self.search_fn(state["keyword"], state["province"], None,
+            if await self._wait_search_slot(job_id):
+                if self.store.auto_stop_requested(job_id):
+                    self.store.auto_finish(job_id, "stopped", "stop_requested")
+                return
+            search_task = asyncio.create_task(self.search_fn(state["keyword"], state["province"], None,
                 excluded_urls=set(), round_number=idx + 1,
                 start_page=int(query_state.get("next_page", 1)), initial_sites=[], page_callback=checkpoint,
-                max_pages=0)
+                max_pages=0))
+            stop_event = self.decision_events.setdefault(job_id, asyncio.Event())
+            stop_task = asyncio.create_task(stop_event.wait())
+            try:
+                done, _ = await asyncio.wait({search_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+                if stop_task in done or self._stop_requested(job_id):
+                    search_task.cancel()
+                    await asyncio.gather(search_task, return_exceptions=True)
+                    if self.store.auto_stop_requested(job_id):
+                        self.store.auto_finish(job_id, "stopped", "stop_requested")
+                    return
+                await search_task
+            finally:
+                stop_task.cancel()
+                await asyncio.gather(stop_task, return_exceptions=True)
+                if not search_task.done():
+                    search_task.cancel()
+                    await asyncio.gather(search_task, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -520,7 +600,9 @@ class JobManager:
                     failed_cycle = []
             self.store.auto_search_retry(job_id, query, str(exc), time.time() + delay,
                 getattr(exc, "http_status", None), diagnostics, next_query_index, failed_cycle)
-            await self._wait_or_stop(job_id, min(delay, 10))
+            failure = self.store.auto_record_failure(job_id, "searching", str(exc), retry_delay_seconds=delay)
+            if failure["terminal"]:
+                return
 
     async def _run_approval_job(self, job_id: str) -> None:
         try:

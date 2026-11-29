@@ -44,6 +44,15 @@ MEMORY_AVAILABLE_FLOOR_MB = max(128, int(os.getenv("MEMORY_AVAILABLE_FLOOR_MB", 
 MEMORY_CHECK_INTERVAL_SECONDS = max(1, int(os.getenv("MEMORY_CHECK_INTERVAL_SECONDS", "15")))
 MAX_SEARCH_PAGES = int(os.getenv("MAX_SEARCH_PAGES", "0"))
 SEARXNG_LANGUAGE = os.getenv("SEARXNG_LANGUAGE", "en-US")
+SEARXNG_MIN_INTERVAL_SECONDS = max(5.0, float(os.getenv("SEARXNG_MIN_INTERVAL_SECONDS", "12")))
+_blocked_search_engines = {"google", "google cse", "duckduckgo", "duckduckgo web", "qwant"}
+SEARXNG_ENGINES = tuple(dict.fromkeys(
+    engine.strip().casefold() for engine in os.getenv(
+        "SEARXNG_ENGINES", "mojeek,startpage,bing,yahoo"
+    ).split(",") if engine.strip() and engine.strip().casefold() not in _blocked_search_engines
+))
+if not SEARXNG_ENGINES:
+    SEARXNG_ENGINES = ("mojeek", "startpage", "bing", "yahoo")
 JOB_DB_PATH = os.getenv("JOB_DB_PATH", "/opt/business-discovery/data/jobs.sqlite3")
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", str(7 * 24 * 60 * 60)))
 JOB_CLEANUP_INTERVAL = int(os.getenv("JOB_CLEANUP_INTERVAL", "3600"))
@@ -58,7 +67,7 @@ CONTACT_HINTS = ("contact", "about", "تماس", "درباره", "ارتباط")
 class DiscoverRequest(BaseModel):
     keyword: str = Field(min_length=1, max_length=120)
     province: str = Field(min_length=1, max_length=80, description="Province or location, e.g. اصفهان or ایران")
-    count: int | None = Field(default=None, ge=1, description="Informational target supplied for caller compatibility; does not limit discovery")
+    count: int | None = Field(default=None, ge=1, description="Stop discovery after this many unique mobile numbers; omit for unbounded discovery")
 
     @field_validator("keyword", "province")
     @classmethod
@@ -91,6 +100,7 @@ async def lifespan(app: FastAPI):
         process_incremental_fn=process_site_incremental,
         memory_guard=MemoryGuard(HOST_MEMORY_BUDGET_MB, MEMORY_AVAILABLE_FLOOR_MB),
         memory_check_interval=MEMORY_CHECK_INTERVAL_SECONDS,
+        search_min_interval_seconds=SEARXNG_MIN_INTERVAL_SECONDS,
     )
     await manager.start()
     app.state.job_manager = manager
@@ -297,7 +307,8 @@ async def search_sites(
             try:
                 response = await client.get(
                     f"{SEARXNG_URL.rstrip('/')}/search",
-                    params={"q": query, "format": "json", "language": request_language, "pageno": page_no},
+                    params={"q": query, "format": "json", "language": request_language,
+                            "pageno": page_no, "engines": ",".join(SEARXNG_ENGINES)},
                 )
                 response.raise_for_status()
                 payload = response.json()
@@ -567,19 +578,61 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
     pages_seen = int(site.get("pages_processed") or 0)
     deadline = time.monotonic() + CRAWL_TIMEOUT
     async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10), follow_redirects=False) as client:
+        async def cancel_remote():
+            if not remote_id:
+                return True
+            try:
+                response = await client.delete(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}", timeout=5)
+                return response.is_success or response.status_code == 404
+            except (httpx.HTTPError, asyncio.TimeoutError):
+                log.warning("Could not cancel Firecrawl job %s", remote_id)
+                return False
+
+        async def pause_for_memory():
+            cancelled = await cancel_remote()
+            if remote_id and cancelled:
+                store.auto_clear_firecrawl_job(job_id, site["url"])
+            return {"paused_memory": True}
+
+        async def request_or_stop(awaitable, timeout: float):
+            request_task = asyncio.create_task(awaitable)
+            try:
+                while True:
+                    if stop_requested():
+                        request_task.cancel()
+                        await asyncio.gather(request_task, return_exceptions=True)
+                        await cancel_remote()
+                        return None, True
+                    done, _ = await asyncio.wait({request_task}, timeout=min(0.5, timeout))
+                    if done:
+                        return request_task.result(), False
+                    if request_task.done():
+                        return request_task.result(), False
+                    timeout -= min(0.5, timeout)
+                    if timeout <= 0:
+                        request_task.cancel()
+                        await asyncio.gather(request_task, return_exceptions=True)
+                        raise httpx.TimeoutException("Firecrawl request timed out")
+            except asyncio.CancelledError:
+                request_task.cancel()
+                await asyncio.gather(request_task, return_exceptions=True)
+                raise
+
         try:
             if stop_requested():
                 return {"stopped": True}
             if memory_guard.snapshot().under_pressure:
-                return {"paused_memory": True}
+                return await pause_for_memory()
             if not remote_id:
-                created = await client.post(
+                created, stopped = await request_or_stop(client.post(
                     f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl",
                     json={"url": site["url"], "limit": MAX_CRAWL_PAGES,
                           "maxDiscoveryDepth": MAX_CRAWL_DEPTH,
                           "scrapeOptions": {"formats": ["markdown", "rawHtml"], "onlyMainContent": False, "timeout": 45000}},
                     timeout=45,
-                )
+                ), 45)
+                if stopped:
+                    return {"stopped": True}
                 created.raise_for_status()
                 remote_id = created.json().get("id")
                 if not remote_id:
@@ -591,7 +644,7 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                     await client.delete(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}", timeout=10)
                     return {"stopped": True}
                 if memory_guard.snapshot().under_pressure:
-                    return {"paused_memory": True}
+                    return await pause_for_memory()
                 endpoint = cursor or f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}"
                 if cursor:
                     endpoint = urljoin(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}", str(cursor))
@@ -599,7 +652,9 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                     actual = urlsplit(endpoint)
                     if (actual.scheme, actual.hostname, actual.port) != (expected.scheme, expected.hostname, expected.port):
                         return {"error": "Firecrawl pagination cursor changed origin", "permanent_failure": True}
-                response = await client.get(endpoint, timeout=30)
+                response, stopped = await request_or_stop(client.get(endpoint, timeout=30), 30)
+                if stopped:
+                    return {"stopped": True}
                 response.raise_for_status()
                 payload = response.json()
                 status = payload.get("status")
@@ -623,6 +678,9 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                                 "number": number, "source_url": source, "website_url": homepage_url(source),
                                 "page_title": title, "page_description": description,
                             })
+                            if stop_requested():
+                                await cancel_remote()
+                                return {"stopped": True}
                     store.auto_set_firecrawl_cursor(job_id, site["url"], cursor, index + 1)
                     pages_seen += 1
                     if stop_requested():
@@ -630,7 +688,7 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                         return {"stopped": True}
                     memory = memory_guard.snapshot()
                     if memory.under_pressure:
-                        return {"paused_memory": True}
+                        return await pause_for_memory()
                 next_url = payload.get("next")
                 if next_url:
                     # Persist a same-origin absolute cursor so restart continues safely.
@@ -639,6 +697,14 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                     actual = urlsplit(next_endpoint)
                     if (actual.scheme, actual.hostname, actual.port) != (expected.scheme, expected.hostname, expected.port):
                         return {"error": "Firecrawl pagination cursor changed origin", "permanent_failure": True}
+                    if next_endpoint == endpoint:
+                        if status == "completed":
+                            return {"pages_processed": pages_seen}
+                        page_offset = len(data)
+                        store.auto_set_firecrawl_cursor(job_id, site["url"], None, page_offset)
+                        cursor = None
+                        await asyncio.sleep(3)
+                        continue
                     store.auto_set_firecrawl_cursor(job_id, site["url"], next_endpoint, 0, page_completed=True)
                     cursor, page_offset = next_endpoint, 0
                     continue
@@ -649,7 +715,11 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                 # Persist current chunk offset before polling the remote job again.
                 page_offset = len(data)
                 store.auto_set_firecrawl_cursor(job_id, site["url"], None, page_offset)
-                await asyncio.sleep(3)
+                for _ in range(6):
+                    if stop_requested():
+                        await cancel_remote()
+                        return {"stopped": True}
+                    await asyncio.sleep(0.5)
             return {"error": "Firecrawl crawl timed out", "retry_at": time.time() + 60}
         except asyncio.CancelledError:
             # Keep the remote job alive across application restarts; its ID/cursor are durable.
