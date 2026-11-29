@@ -468,6 +468,12 @@ class JobManager:
                         if result.get("retry_at"):
                             self.store.auto_retry_url(job_id, candidate["url"], error or "transient crawl failure",
                                                      float(result["retry_at"]), result.get("diagnostics"))
+                            if error == "Firecrawl crawl timed out" or "timeout_streak" in (result.get("diagnostics") or {}):
+                                log.warning(
+                                    "Firecrawl crawl for %s exceeded its work window after %s saved page checkpoints; retrying the same remote job",
+                                    candidate["url"], int(result.get("pages_processed", candidate.get("pages_processed", 0))),
+                                )
+                                continue
                             failure = self.store.auto_record_failure(job_id, "crawling", error or "transient crawl failure",
                                 retry_delay_seconds=max(1.0, float(result["retry_at"]) - time.time()))
                             if failure["terminal"]:

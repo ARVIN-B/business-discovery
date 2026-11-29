@@ -154,6 +154,9 @@ class JobStore:
                 );
                 """
             )
+            job_url_columns = {row["name"] for row in connection.execute("PRAGMA table_info(job_urls)")}
+            if "timeout_streak" not in job_url_columns:
+                connection.execute("ALTER TABLE job_urls ADD COLUMN timeout_streak INTEGER NOT NULL DEFAULT 0")
             self._migrate_legacy_jobs(connection)
             self._migrate_job_model(connection)
             self._migrate_auto_jobs(connection)
@@ -603,6 +606,9 @@ class JobStore:
             if row["status"] in TERMINAL:
                 connection.commit()
                 return {"terminal": True, "failure_count": int(state.get("failure_count", 0))}
+            failure_number = int(connection.execute(
+                "SELECT COALESCE(MAX(failure_number),0)+1 FROM job_failures WHERE job_id=?", (job_id,),
+            ).fetchone()[0])
             failure_count = int(state.get("failure_count", 0)) + 1
             now = time.time()
             terminal = failure_count >= max(1, int(max_failures))
@@ -624,7 +630,7 @@ class JobStore:
                 status = "queued"
             connection.execute(
                 "INSERT INTO job_failures(job_id,failure_number,stage,error,retry_at,created_at) VALUES(?,?,?,?,?,?)",
-                (job_id, failure_count, stage[:80], error, retry_at, now),
+                (job_id, failure_number, stage[:80], error, retry_at, now),
             )
             connection.execute("UPDATE jobs SET status=?,state_json=?,updated_at=?,expires_at=? WHERE job_id=?",
                                (status, self._json(state), now, now + self.retention_seconds if terminal else now + self.retention_seconds, job_id))
@@ -1583,6 +1589,32 @@ class JobStore:
                                 (now, job_id, job_id, url))
             connection.execute("COMMIT")
 
+    def auto_record_crawl_timeout(self, job_id: str, url: str, progressed: bool) -> int:
+        """Track consecutive timeout windows without progress for one URL."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT timeout_streak,pages_processed FROM job_urls WHERE job_id=? AND url=?", (job_id, url),
+            ).fetchone()
+            if row is None:
+                raise KeyError(url)
+            streak = 0 if progressed else int(row["timeout_streak"] or 0) + 1
+            now = time.time()
+            connection.execute("UPDATE job_urls SET timeout_streak=? WHERE job_id=? AND url=?", (streak, job_id, url))
+            connection.execute("UPDATE jobs SET updated_at=? WHERE job_id=?", (now, job_id))
+            self._append_event(connection, job_id, "crawl_timeout", {
+                "candidate_url": url, "progressed": bool(progressed), "timeout_streak": streak,
+                "pages_processed": int(row["pages_processed"] or 0),
+            })
+            connection.commit()
+            return streak
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def auto_record_number(self, job_id: str, candidate_url: str, record: dict) -> bool:
         connection = self._connect()
         try:
@@ -1672,7 +1704,7 @@ class JobStore:
             status = "failed" if permanent_failure else "completed"
             now = time.time()
             connection.execute(
-                "UPDATE job_urls SET status=?,last_error=?,retry_at=NULL,completed_at=?,firecrawl_job_id=NULL,firecrawl_next_url=NULL,firecrawl_page_offset=0 WHERE job_id=? AND url=?",
+                "UPDATE job_urls SET status=?,last_error=?,retry_at=NULL,completed_at=?,firecrawl_job_id=NULL,firecrawl_next_url=NULL,firecrawl_page_offset=0,timeout_streak=0 WHERE job_id=? AND url=?",
                 (status, error[:500] if error else None, now, job_id, url),
             )
             state["current_url"] = None
@@ -1681,6 +1713,9 @@ class JobStore:
                 state["successful_page_count"] = int(state.get("successful_page_count", 0)) + 1
             state.pop("retry_at", None)
             state.pop("retry_stage", None)
+            state["failure_count"] = 0
+            state.pop("last_error", None)
+            state.pop("last_failure_stage", None)
             state["last_checkpoint_at"] = now
             compat_id = uuid.uuid4().hex
             connection.execute("UPDATE job_urls SET compat_decision_id=? WHERE job_id=? AND url=?", (compat_id, job_id, url))

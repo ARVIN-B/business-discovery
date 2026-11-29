@@ -36,6 +36,12 @@ Idempotency-Key: <کلید ثابت برای همان Job محلی>
 
 برای جست‌وجوی کشوری مقدار `province` برابر `ایران` است. `count: null` یعنی Business Discovery نباید تعداد شماره‌های هدف Info Extractor را به‌عنوان سقف URL یا Crawl در نظر بگیرد؛ Info مالک هدف یکتای مشترک بین منابع است و فقط هنگام لغو باید stop بفرستد. در retryهای ایجاد Job، همان `Idempotency-Key` را نگه دارید.
 
+## Jobهای طولانی و تعداد بالا
+
+رسیدن به ۱۰۰۰ شماره ممکن است چندین ساعت طول بکشد؛ timeout و تعداد reconnect مربوط به هر اتصال SSE را به‌عنوان سقف کل Job استفاده نکنید. پس از قطع SSE، با `Last-Event-ID` از همان رویداد ادامه دهید و تا وقتی Job در Business Discovery نهایی نشده یا کاربر آن را لغو نکرده، reconnect را با backoff ادامه دهید. محدودیت ثابت مثل «۵ بار reconnect و سپس شکست کل Job» برای این جریان مناسب نیست.
+
+فقط وقتی هدف یکتای Info Extractor به دست آمد یا کاربر لغو کرد، `/stop` را بفرستید. اگر status برابر `stopped` شد، `reason` و eventهای آخر را بررسی کنید؛ `failure_limit` یعنی چند خطای واقعیِ پیاپی، نه پایان عادی crawl یا خالی بودن یک صفحهٔ جست‌وجو. Timeout قابل‌بازیابی Firecrawl با checkpoint ادامه می‌یابد و نباید به‌تنهایی Job را در Info نهایی کند.
+
 پاسخ ایجاد Job شامل `job_id` و آدرس‌های `events_url`، `status_url`، `result_url` و `stop_url` است. پاسخ‌ها باید از همان origin تنظیم‌شده باشند. تمام endpointهای `/v1` نیاز به Bearer token دارند.
 
 ## جریان رویداد و لغو

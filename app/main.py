@@ -31,9 +31,10 @@ SEARXNG_URL = os.getenv("SEARXNG_URL", "http://127.0.0.1:8889")
 FIRECRAWL_URL = os.getenv("FIRECRAWL_URL", "http://127.0.0.1:3002")
 API_KEY = os.getenv("API_KEY", "")
 SEARCH_TIMEOUT = float(os.getenv("SEARCH_TIMEOUT", "20"))
-CRAWL_TIMEOUT = float(os.getenv("CRAWL_TIMEOUT", "240"))
+CRAWL_TIMEOUT = max(300.0, float(os.getenv("CRAWL_TIMEOUT", "900")))
 MAX_CRAWL_PAGES = min(50, max(1, int(os.getenv("MAX_CRAWL_PAGES", "10"))))
 MAX_CRAWL_DEPTH = min(5, max(0, int(os.getenv("MAX_CRAWL_DEPTH", "2"))))
+MAX_CRAWL_TIMEOUTS_WITHOUT_PROGRESS = 3
 MAX_CONCURRENT_SITES = 1
 SEARCH_URL_FACTOR = 1.6
 MAX_SEARCH_ROUNDS = 3  # Retained only by the legacy synchronous helper.
@@ -329,7 +330,8 @@ async def search_sites(
                 http_status = getattr(response, "status_code", None)
                 raise SearchProviderError(f"SearXNG request failed: {type(exc).__name__}", retry_after,
                     http_status=http_status, diagnostics={"requested_at": requested_at, "page": page_no,
-                    "language": request_language, "error_type": type(exc).__name__}) from exc
+                    "language": request_language, "engines": list(SEARXNG_ENGINES),
+                    "error_type": type(exc).__name__}) from exc
 
             raw_url_count = 0
             valid_url_count = 0
@@ -378,11 +380,13 @@ async def search_sites(
                     http_status=response.status_code,
                     diagnostics={"requested_at": requested_at, "page": page_no, "http_status": response.status_code,
                         "raw_result_count": 0, "unresponsive_engines": unresponsive[:10],
-                        "language": request_language, "provider_failure": True},
+                        "language": request_language, "engines": list(SEARXNG_ENGINES),
+                        "provider_failure": True},
                 )
             diagnostics = {
                 "requested_at": requested_at, "page": page_no, "http_status": response.status_code,
-                "language": request_language, "raw_result_count": len(items), "results_with_url": raw_url_count,
+                "language": request_language, "engines": list(SEARXNG_ENGINES),
+                "raw_result_count": len(items), "results_with_url": raw_url_count,
                 "valid_url_count": valid_url_count, "new_url_count": len(new_sites),
                 "duplicate_url_count": duplicate_count, "rejected_url_count": sum(rejected.values()),
                 "rejected_reasons": rejected, "unresponsive_engines": unresponsive[:10] if isinstance(unresponsive, list) else [],
@@ -576,6 +580,7 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
     cursor = site.get("firecrawl_next_url")
     page_offset = int(site.get("firecrawl_page_offset") or 0)
     pages_seen = int(site.get("pages_processed") or 0)
+    starting_pages_seen = pages_seen
     deadline = time.monotonic() + CRAWL_TIMEOUT
     async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10), follow_redirects=False) as client:
         async def cancel_remote():
@@ -628,6 +633,7 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                     f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl",
                     json={"url": site["url"], "limit": MAX_CRAWL_PAGES,
                           "maxDiscoveryDepth": MAX_CRAWL_DEPTH,
+                          "maxConcurrency": 1,
                           "scrapeOptions": {"formats": ["markdown", "rawHtml"], "onlyMainContent": False, "timeout": 45000}},
                     timeout=45,
                 ), 45)
@@ -720,7 +726,25 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                         await cancel_remote()
                         return {"stopped": True}
                     await asyncio.sleep(0.5)
-            return {"error": "Firecrawl crawl timed out", "retry_at": time.time() + 60}
+            progressed = pages_seen > starting_pages_seen
+            timeout_streak = store.auto_record_crawl_timeout(job_id, site["url"], progressed)
+            if not progressed and timeout_streak >= MAX_CRAWL_TIMEOUTS_WITHOUT_PROGRESS:
+                if await cancel_remote():
+                    store.auto_clear_firecrawl_job(job_id, site["url"])
+                    return {
+                        "error": "Firecrawl made no crawl progress across three work windows",
+                        "permanent_failure": True,
+                        "diagnostics": {"timeout_streak": timeout_streak, "pages_processed": pages_seen},
+                    }
+                return {
+                    "error": "Firecrawl timed out without progress and remote cancellation failed",
+                    "retry_at": time.time() + 60,
+                    "pages_processed": pages_seen,
+                    "diagnostics": {"timeout_streak": timeout_streak},
+                }
+            return {"error": "Firecrawl crawl timed out", "retry_at": time.time() + 30,
+                    "pages_processed": pages_seen,
+                    "diagnostics": {"timeout_streak": timeout_streak, "progressed": progressed}}
         except asyncio.CancelledError:
             # Keep the remote job alive across application restarts; its ID/cursor are durable.
             raise
