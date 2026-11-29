@@ -13,6 +13,8 @@ from email.utils import parsedate_to_datetime
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlsplit
 
+import httpx
+
 from .job_store import IdempotencyConflict, JobStore, TERMINAL
 from .memory_guard import MemoryGuard
 
@@ -48,6 +50,7 @@ class JobManager:
         self.query_fn = query_fn
         self.process_fn = process_fn
         self.normalize_phone_fn = normalize_phone_fn
+        self.firecrawl_url = os.getenv("FIRECRAWL_URL", "http://127.0.0.1:3002").rstrip("/")
         self.max_concurrent_sites = 1
         self.max_rounds = max_rounds
         self.url_factor = url_factor
@@ -388,6 +391,12 @@ class JobManager:
         if self.store.auto_stop_requested(job_id):
             return True
         current = self.store.get(job_id)
+        if snapshot.under_pressure and self.store.auto_active_firecrawl(job_id):
+            # A live crawl is already bounded by Firecrawl's container limits. Cancelling
+            # it at the free-memory threshold restarts the same URL indefinitely.
+            if current and current["state"].get("current_stage") == "paused_memory":
+                self.store.auto_resume_memory(job_id, snapshot.as_dict())
+            return False
         if not snapshot.under_pressure:
             if current and current["state"].get("current_stage") == "paused_memory":
                 self.store.auto_resume_memory(job_id, snapshot.as_dict())
@@ -395,6 +404,26 @@ class JobManager:
         self.store.auto_pause_memory(job_id, snapshot.reason or "memory pressure", snapshot.as_dict())
         self.store.auto_defer_for_memory(job_id, snapshot.as_dict(), minimum_delay=self.memory_check_interval)
         return True
+
+    async def _cancel_active_firecrawl(self, job_id: str) -> bool:
+        active = self.store.auto_active_firecrawl(job_id)
+        if not active:
+            return True
+        endpoint = f"{self.firecrawl_url}/v2/crawl/{active['firecrawl_job_id']}"
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(10, connect=5)) as client:
+                    response = await client.delete(endpoint)
+                if response.is_success or response.status_code == 404:
+                    self.store.auto_clear_firecrawl_job(job_id, active["url"])
+                    return True
+                message = f"Firecrawl cancellation returned HTTP {response.status_code}"
+            except (httpx.HTTPError, asyncio.TimeoutError) as exc:
+                message = f"Firecrawl cancellation failed ({type(exc).__name__})"
+            log.warning("%s for job %s, attempt %s/3", message, job_id, attempt + 1)
+            if attempt < 2:
+                await asyncio.sleep(attempt + 1)
+        return False
 
     async def _wait_or_stop(self, job_id: str, seconds: float) -> bool:
         """Wait for a retry deadline, but wake promptly for stop or service shutdown."""
@@ -431,14 +460,20 @@ class JobManager:
                     return
                 state = snap["state"]
                 if state.get("stop_requested"):
-                    self.store.auto_finish(job_id, "stopped", "stop_requested")
+                    cancelled = await self._cancel_active_firecrawl(job_id)
+                    reason = "stop_requested" if cancelled else "stop_requested_remote_cancel_failed"
+                    self.store.auto_finish(job_id, "stopped", reason)
                     return
                 if state.get("goal_reached"):
-                    self.store.auto_finish(job_id, "completed", "target_reached")
+                    cancelled = await self._cancel_active_firecrawl(job_id)
+                    reason = "target_reached" if cancelled else "target_reached_remote_cancel_failed"
+                    self.store.auto_finish(job_id, "completed", reason)
                     return
                 if await self._defer_for_memory_pressure(job_id):
                     if self.store.auto_stop_requested(job_id):
-                        self.store.auto_finish(job_id, "stopped", "stop_requested")
+                        cancelled = await self._cancel_active_firecrawl(job_id)
+                        reason = "stop_requested" if cancelled else "stop_requested_remote_cancel_failed"
+                        self.store.auto_finish(job_id, "stopped", reason)
                     return
                 batch = self.store.auto_active_batch(job_id)
                 if batch and batch["status"] in {"ready", "crawling"}:
@@ -459,10 +494,14 @@ class JobManager:
                             continue
                         latest = self.store.get(job_id)
                         if latest and latest["state"].get("goal_reached"):
-                            self.store.auto_finish(job_id, "completed", "target_reached")
+                            cancelled = await self._cancel_active_firecrawl(job_id)
+                            reason = "target_reached" if cancelled else "target_reached_remote_cancel_failed"
+                            self.store.auto_finish(job_id, "completed", reason)
                             return
                         if result.get("stopped") or self.store.auto_stop_requested(job_id):
-                            self.store.auto_finish(job_id, "stopped", "stop_requested")
+                            cancelled = await self._cancel_active_firecrawl(job_id)
+                            reason = "stop_requested" if cancelled else "stop_requested_remote_cancel_failed"
+                            self.store.auto_finish(job_id, "stopped", reason)
                             return
                         error = str(result.get("error"))[:500] if result.get("error") else None
                         if result.get("retry_at"):
@@ -1166,6 +1205,8 @@ class JobManager:
         outcome = self.store.request_stop(job_id)
         if outcome is not None:
             self.decision_events.setdefault(job_id, asyncio.Event()).set()
+            if self.automatic_jobs:
+                self.queue_wakeup.set()
         return outcome
 
     @staticmethod

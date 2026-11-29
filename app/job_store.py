@@ -558,8 +558,11 @@ class JobStore:
         with self._db() as connection:
             row = connection.execute(
                 """SELECT job_id FROM jobs WHERE status='queued'
-                   AND (json_extract(state_json,'$.retry_at') IS NULL OR json_extract(state_json,'$.retry_at')<=?)
-                   ORDER BY created_at,job_id LIMIT 1""", (now,),
+                   AND (json_extract(state_json,'$.stop_requested')=1
+                        OR json_extract(state_json,'$.retry_at') IS NULL
+                        OR json_extract(state_json,'$.retry_at')<=?)
+                   ORDER BY CASE WHEN json_extract(state_json,'$.stop_requested')=1 THEN 0 ELSE 1 END,
+                            created_at,job_id LIMIT 1""", (now,),
             ).fetchone()
         return str(row["job_id"]) if row else None
 
@@ -664,7 +667,7 @@ class JobStore:
                 connection.commit()
                 return False
             state = json.loads(row["state_json"])
-            if state.get("stop_requested"):
+            if state.get("stop_requested") and int(state.get("job_model_version", 3)) < 5:
                 state["status"] = "stopped"
                 state["current_stage"] = "stopped"
                 connection.execute("UPDATE jobs SET status='stopped',state_json=? WHERE job_id=?", (self._json(state), job_id))
@@ -827,18 +830,35 @@ class JobStore:
                 return None
             state = json.loads(row["state_json"])
             status = str(row["status"])
+            active_url_count = len(state.get("active_urls", []))
+            if int(state.get("job_model_version", 3)) >= 5 and state.get("current_url"):
+                active_url_count = max(1, active_url_count)
             if status in TERMINAL:
                 connection.commit()
-                return {"status": status, "stop_requested": bool(state.get("stop_requested")), "active_url_count": len(state.get("active_urls", []))}
+                return {"status": status, "stop_requested": bool(state.get("stop_requested")), "active_url_count": active_url_count}
             already = bool(state.get("stop_requested"))
             state["stop_requested"] = True
             now = time.time()
             if status == "queued":
-                state["status"] = state["current_stage"] = "stopped"
-                state["completion_reason"] = "stop_requested"
-                connection.execute("UPDATE jobs SET status='stopped',state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
-                self._append_event(connection, job_id, "job_stopped", {"job_id": job_id, "status": "stopped", **self._state_summary(state)})
-                status = "stopped"
+                active_remote = None
+                if int(state.get("job_model_version", 3)) >= 5:
+                    active_remote = connection.execute(
+                        "SELECT 1 FROM job_urls WHERE job_id=? AND status='processing' AND firecrawl_job_id IS NOT NULL LIMIT 1",
+                        (job_id,),
+                    ).fetchone()
+                if active_remote:
+                    state["current_stage"] = "stopping"
+                    connection.execute("UPDATE jobs SET state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
+                    if not already:
+                        self._append_event(connection, job_id, "job_stop_requested", {
+                            "status": "queued", "active_url_count": active_url_count,
+                        })
+                else:
+                    state["status"] = state["current_stage"] = "stopped"
+                    state["completion_reason"] = "stop_requested"
+                    connection.execute("UPDATE jobs SET status='stopped',state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
+                    self._append_event(connection, job_id, "job_stopped", {"job_id": job_id, "status": "stopped", **self._state_summary(state)})
+                    status = "stopped"
             else:
                 if int(state.get("job_model_version", 3)) >= 4 and state.get("current_stage") == "awaiting_approval":
                     state["status"] = state["current_stage"] = "stopped"
@@ -852,9 +872,9 @@ class JobStore:
                         state["current_stage"] = "stopping"
                     connection.execute("UPDATE jobs SET state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
                     if not already:
-                        self._append_event(connection, job_id, "job_stop_requested", {"status": "running", "active_url_count": len(state.get("active_urls", []))})
+                        self._append_event(connection, job_id, "job_stop_requested", {"status": "running", "active_url_count": active_url_count})
             connection.commit()
-            return {"status": status, "stop_requested": True, "active_url_count": len(state.get("active_urls", []))}
+            return {"status": status, "stop_requested": True, "active_url_count": active_url_count}
         except Exception:
             connection.rollback()
             raise
@@ -869,11 +889,20 @@ class JobStore:
 
     @staticmethod
     def _state_summary(state: dict) -> dict:
-        return {"status": state["status"], "current_round": state["current_round"],
-            "discovered_page_count": state["discovered_page_count"], "processed_page_count": state["processed_page_count"],
-            "successful_page_count": state["successful_page_count"], "discovered_in_round": state["discovered_in_round"],
-            "processed_in_round": state["processed_in_round"], "remaining_in_round": state["remaining_in_round"],
-            "successful_results": len(state["results"]), "requested_count": state["requested_count"]}
+        return {"status": state.get("status", "unknown"), "current_round": state.get("current_round", 0),
+            "discovered_page_count": state.get("discovered_page_count", 0), "processed_page_count": state.get("processed_page_count", 0),
+            "successful_page_count": state.get("successful_page_count", 0), "discovered_in_round": state.get("discovered_in_round", 0),
+            "processed_in_round": state.get("processed_in_round", 0), "remaining_in_round": state.get("remaining_in_round", 0),
+            "successful_results": len(state.get("results", [])) if "results" in state else int(state.get("result_count", 0)),
+            "requested_count": state.get("requested_count")}
+
+    def auto_active_firecrawl(self, job_id: str) -> dict | None:
+        with self._db() as connection:
+            row = connection.execute(
+                "SELECT url,firecrawl_job_id FROM job_urls WHERE job_id=? AND status='processing' AND firecrawl_job_id IS NOT NULL ORDER BY position LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        return {"url": str(row["url"]), "firecrawl_job_id": str(row["firecrawl_job_id"])} if row else None
 
     def record_search_page(self, job_id: str, query: str, next_page: int, candidates: list[dict], exhausted: bool,
                            diagnostics: dict | None = None) -> dict:

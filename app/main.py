@@ -593,12 +593,6 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                 log.warning("Could not cancel Firecrawl job %s", remote_id)
                 return False
 
-        async def pause_for_memory():
-            cancelled = await cancel_remote()
-            if remote_id and cancelled:
-                store.auto_clear_firecrawl_job(job_id, site["url"])
-            return {"paused_memory": True}
-
         async def request_or_stop(awaitable, timeout: float):
             request_task = asyncio.create_task(awaitable)
             try:
@@ -626,8 +620,11 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
         try:
             if stop_requested():
                 return {"stopped": True}
-            if memory_guard.snapshot().under_pressure:
-                return await pause_for_memory()
+            if not remote_id and memory_guard.snapshot().under_pressure:
+                # Defer before creating Firecrawl work. Once a remote crawl is active,
+                # keep its durable job ID and let its configured container limits bound
+                # memory; cancelling it at this threshold caused endless full restarts.
+                return {"paused_memory": True}
             if not remote_id:
                 created, stopped = await request_or_stop(client.post(
                     f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl",
@@ -649,8 +646,6 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                 if stop_requested():
                     await client.delete(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}", timeout=10)
                     return {"stopped": True}
-                if memory_guard.snapshot().under_pressure:
-                    return await pause_for_memory()
                 endpoint = cursor or f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}"
                 if cursor:
                     endpoint = urljoin(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}", str(cursor))
@@ -692,9 +687,16 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                     if stop_requested():
                         await client.delete(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{remote_id}", timeout=10)
                         return {"stopped": True}
-                    memory = memory_guard.snapshot()
-                    if memory.under_pressure:
-                        return await pause_for_memory()
+                try:
+                    crawl_total = int(payload.get("total") or 0)
+                    crawl_completed = int(payload.get("completed") or 0)
+                except (TypeError, ValueError):
+                    crawl_total = crawl_completed = 0
+                if status == "completed" or (crawl_total > 0 and crawl_completed >= crawl_total):
+                    # Firecrawl can briefly keep the group status as "scraping" after
+                    # all page jobs have completed. We already consumed this response's
+                    # data, and the configured crawl limit fits in one status page.
+                    return {"pages_processed": pages_seen}
                 next_url = payload.get("next")
                 if next_url:
                     # Persist a same-origin absolute cursor so restart continues safely.
@@ -707,8 +709,8 @@ async def process_site_incremental(site: dict, job_id: str, store: JobStore, mem
                         if status == "completed":
                             return {"pages_processed": pages_seen}
                         page_offset = len(data)
-                        store.auto_set_firecrawl_cursor(job_id, site["url"], None, page_offset)
-                        cursor = None
+                        store.auto_set_firecrawl_cursor(job_id, site["url"], endpoint, page_offset)
+                        cursor = endpoint
                         await asyncio.sleep(3)
                         continue
                     store.auto_set_firecrawl_cursor(job_id, site["url"], next_endpoint, 0, page_completed=True)
