@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from pathlib import Path
@@ -46,6 +47,7 @@ class AutoJobTests(unittest.IsolatedAsyncioTestCase):
             self.store, search, lambda *_: "query", lambda *_: {}, lambda value: value,
             search_batch_size=2, search_queries_fn=lambda *_: ["first", "second"],
             process_incremental_fn=process, memory_guard=MemoryGuard(100000, 1),
+            search_min_interval_seconds=1,
         )
         await self.manager.start()
         job, created = self.manager.submit("keyword", "استان", None)
@@ -70,6 +72,56 @@ class AutoJobTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["compatibility_noop"])
         with self.assertRaises(DecisionConflict):
             self.manager.decide(job_id, "unknown", False)
+
+    async def test_url_is_skipped_after_three_failures_and_next_url_runs(self):
+        attempts = {}
+
+        async def search(*args, **kwargs):
+            candidates = [
+                {"url": "https://local.ir/fails", "website_url": "https://local.ir/"},
+                {"url": "https://local.ir/works", "website_url": "https://local.ir/"},
+            ]
+            await kwargs["page_callback"](2, candidates, True, {"raw_result_count": 2})
+
+        async def process(site, job_id, store, guard, stop_requested):
+            attempts[site["url"]] = attempts.get(site["url"], 0) + 1
+            if site["url"].endswith("/fails"):
+                return {"error": "temporary Firecrawl transport error", "retry_at": time.time() + 0.1}
+            return {"pages_processed": 1}
+
+        self.manager = JobManager(
+            self.store, search, lambda *_: "query", lambda *_: {}, lambda value: value,
+            search_batch_size=2, search_queries_fn=lambda *_: ["query"],
+            process_incremental_fn=process, memory_guard=MemoryGuard(100000, 1),
+            search_min_interval_seconds=1,
+        )
+        await self.manager.start()
+        job, _ = self.manager.submit("keyword", "province", None)
+        final = None
+        for _ in range(500):
+            final = self.manager.status(job["job_id"])
+            if final and final["status"] in {"completed", "failed", "stopped"}:
+                break
+            await asyncio.sleep(0.01)
+
+        self.assertEqual(final["status"], "completed")
+        self.assertEqual(attempts, {"https://local.ir/fails": 3, "https://local.ir/works": 1})
+        failed = self.store.get(job["job_id"])["state"]
+        self.assertEqual(failed["failure_count"], 0)
+        self.assertEqual(final["failed_url_count"], 1)
+
+    async def test_global_failure_limit_is_six(self):
+        job_id, _ = self.store.create(
+            "failure-limit-job",
+            {"job_model_version": 5, "status": "running", "failure_count": 0},
+            "failure-limit-hash",
+            None,
+        )
+        outcomes = [self.store.auto_record_failure(job_id, "worker", "temporary") for _ in range(6)]
+        self.assertEqual([outcome["terminal"] for outcome in outcomes], [False] * 5 + [True])
+        record = self.store.get(job_id)
+        self.assertEqual(record["status"], "stopped")
+        self.assertEqual(record["state"]["failure_count"], 6)
 
     async def test_v4_waiting_approval_migrates_and_preserves_old_decision(self):
         state = {
