@@ -152,6 +152,17 @@ class JobStore:
                     key TEXT PRIMARY KEY,
                     value REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS site_crawl_pages (
+                    job_id TEXT NOT NULL REFERENCES jobs(job_id) ON DELETE CASCADE,
+                    page_url TEXT NOT NULL,
+                    page_title TEXT NOT NULL DEFAULT '',
+                    page_description TEXT NOT NULL DEFAULT '',
+                    markdown TEXT NOT NULL DEFAULT '',
+                    position INTEGER NOT NULL,
+                    PRIMARY KEY(job_id, page_url)
+                );
+                CREATE INDEX IF NOT EXISTS idx_site_crawl_pages_order
+                    ON site_crawl_pages(job_id, position);
                 """
             )
             job_url_columns = {row["name"] for row in connection.execute("PRAGMA table_info(job_urls)")}
@@ -566,6 +577,208 @@ class JobStore:
             ).fetchone()
         return str(row["job_id"]) if row else None
 
+    def complete_site_crawl(self, job_id: str, pages: list[dict], *, page_limit_reached: bool = False) -> bool:
+        """Publish one isolated site crawl result and finish its shared queue job."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status,state_json FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            state = json.loads(row["state_json"])
+            if state.get("job_type") != "site_crawl":
+                raise ValueError("Job is not a site crawl")
+            now = time.time()
+            if state.get("stop_requested"):
+                state.update({
+                    "status": "stopped",
+                    "current_stage": "stopped",
+                    "current_phase": "stopped",
+                    "completion_reason": "stop_requested",
+                    "completed_at": now,
+                    "last_checkpoint_at": now,
+                })
+                connection.execute(
+                    "UPDATE jobs SET status='stopped',state_json=?,updated_at=?,expires_at=? WHERE job_id=?",
+                    (self._json(state), now, now + self.retention_seconds, job_id),
+                )
+                self._append_event(connection, job_id, "job_stopped", {
+                    "job_id": job_id,
+                    "status": "stopped",
+                    "reason": "stop_requested",
+                    "page_count": int(state.get("page_count", 0)),
+                })
+                connection.commit()
+                return False
+            connection.execute("DELETE FROM site_crawl_pages WHERE job_id=?", (job_id,))
+            for position, page in enumerate(pages):
+                connection.execute(
+                    """INSERT INTO site_crawl_pages(
+                        job_id,page_url,page_title,page_description,markdown,position
+                    ) VALUES(?,?,?,?,?,?)""",
+                    (
+                        job_id,
+                        str(page["url"]),
+                        str(page.get("title", ""))[:500],
+                        str(page.get("description", ""))[:2000],
+                        str(page.get("markdown", "")),
+                        position,
+                    ),
+                )
+            state.update({
+                "status": "completed",
+                "current_stage": "completed",
+                "current_phase": "completed",
+                "page_count": len(pages),
+                "page_limit_reached": bool(page_limit_reached),
+                "completed_at": now,
+                "last_checkpoint_at": now,
+                "retry_at": None,
+                "last_error": None,
+            })
+            connection.execute(
+                "UPDATE jobs SET status='completed',state_json=?,updated_at=?,expires_at=? WHERE job_id=?",
+                (self._json(state), now, now + self.retention_seconds, job_id),
+            )
+            self._append_event(connection, job_id, "job_completed", {
+                "job_id": job_id,
+                "status": "completed",
+                "request_id": state.get("request_id"),
+                "bot_id": state.get("bot_id"),
+                "page_count": len(pages),
+                "page_limit_reached": bool(page_limit_reached),
+            })
+            connection.commit()
+            return True
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def retry_site_crawl(self, job_id: str, error: str, *, retry_delay_seconds: float = 30) -> bool:
+        """Requeue failed crawl work a bounded number of times; return terminal state."""
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status,state_json FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(job_id)
+            state = json.loads(row["state_json"])
+            if state.get("job_type") != "site_crawl":
+                raise ValueError("Job is not a site crawl")
+            if state.get("stop_requested"):
+                now = time.time()
+                state.update({
+                    "status": "stopped",
+                    "current_stage": "stopped",
+                    "current_phase": "stopped",
+                    "completion_reason": "stop_requested",
+                    "completed_at": now,
+                    "last_checkpoint_at": now,
+                })
+                connection.execute(
+                    "UPDATE jobs SET status='stopped',state_json=?,updated_at=?,expires_at=? WHERE job_id=?",
+                    (self._json(state), now, now + self.retention_seconds, job_id),
+                )
+                self._append_event(connection, job_id, "job_stopped", {
+                    "job_id": job_id,
+                    "status": "stopped",
+                    "reason": "stop_requested",
+                    "page_count": int(state.get("page_count", 0)),
+                })
+                connection.commit()
+                return True
+            attempts = int(state.get("attempt_count", 0)) + 1
+            terminal = attempts >= 3
+            now = time.time()
+            safe_error = str(error)[:500]
+            state.update({
+                "attempt_count": attempts,
+                "last_error": safe_error,
+                "retry_at": None if terminal else now + max(1, retry_delay_seconds),
+                "last_checkpoint_at": now,
+                "current_stage": "failed" if terminal else "queued",
+                "current_phase": "failed" if terminal else "queued",
+                "status": "failed" if terminal else "queued",
+                "completed_at": now if terminal else None,
+            })
+            connection.execute(
+                "UPDATE jobs SET status=?,state_json=?,updated_at=?,expires_at=? WHERE job_id=?",
+                (state["status"], self._json(state), now, now + self.retention_seconds, job_id),
+            )
+            self._append_event(connection, job_id, "job_failed" if terminal else "job_retry_scheduled", {
+                "job_id": job_id,
+                "status": state["status"],
+                "request_id": state.get("request_id"),
+                "bot_id": state.get("bot_id"),
+                "attempt_count": attempts,
+                "retry_at": state.get("retry_at"),
+                "error": safe_error,
+            })
+            connection.commit()
+            return terminal
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
+    def site_crawl_pages(self, job_id: str) -> list[dict] | None:
+        with self._db() as connection:
+            row = connection.execute(
+                "SELECT state_json FROM jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            state = json.loads(row["state_json"])
+            if state.get("job_type") != "site_crawl":
+                return None
+            return [dict(page) for page in connection.execute(
+                "SELECT page_url AS url,page_title AS title,page_description AS description,markdown "
+                "FROM site_crawl_pages WHERE job_id=? ORDER BY position",
+                (job_id,),
+            ).fetchall()]
+
+    def site_crawl_stop_requested(self, job_id: str) -> bool:
+        with self._db() as connection:
+            row = connection.execute("SELECT state_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+        return bool(row and json.loads(row["state_json"]).get("stop_requested"))
+
+    def site_crawl_progress(self, job_id: str, page_count: int) -> None:
+        connection = self._connect()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT status,state_json FROM jobs WHERE job_id=?", (job_id,)).fetchone()
+            if row is None:
+                connection.commit()
+                return
+            state = json.loads(row["state_json"])
+            if state.get("job_type") != "site_crawl" or row["status"] != "running":
+                connection.commit()
+                return
+            current = int(state.get("page_count", 0))
+            updated = max(current, max(0, int(page_count)))
+            if updated == current:
+                connection.commit()
+                return
+            state.update({"page_count": updated, "last_checkpoint_at": time.time()})
+            connection.execute(
+                "UPDATE jobs SET state_json=?,updated_at=? WHERE job_id=?",
+                (self._json(state), time.time(), job_id),
+            )
+            self._append_event(connection, job_id, "crawl_progress", {"page_count": updated})
+            connection.commit()
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
+
     def queued_job_wait_seconds(self, now: float | None = None, ceiling: float = 30.0) -> float:
         now = time.time() if now is None else float(now)
         with self._db() as connection:
@@ -596,9 +809,9 @@ class JobStore:
         finally:
             connection.close()
 
-    def auto_record_failure(self, job_id: str, stage: str, error: str, *, max_failures: int = 3,
+    def auto_record_failure(self, job_id: str, stage: str, error: str, *, max_failures: int = 6,
                             retry_delay_seconds: float = 5.0) -> dict:
-        """Durably count a recoverable job failure and either queue a retry or stop after three."""
+        """Durably count a recoverable job failure and either queue a retry or stop at the limit."""
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -678,9 +891,16 @@ class JobStore:
             if float(state.get("retry_at", 0) or 0) <= time.time():
                 state.pop("retry_at", None)
             resumed_stage = state.get("resume_stage")
+            if state.get("job_type") == "site_crawl":
+                now = time.time()
+                state.update({
+                    "current_stage": "crawling",
+                    "current_phase": "crawling",
+                    "started_at": state.get("started_at") or now,
+                })
             if int(state.get("job_model_version", 3)) < 4:
                 state["current_stage"] = "preparing"
-            elif state.get("current_stage") in {"queued", "preparing"}:
+            elif state.get("job_type") != "site_crawl" and state.get("current_stage") in {"queued", "preparing"}:
                 state["current_stage"] = "searching"
             else:
                 state.pop("resume_stage", None)
@@ -833,6 +1053,8 @@ class JobStore:
             active_url_count = len(state.get("active_urls", []))
             if int(state.get("job_model_version", 3)) >= 5 and state.get("current_url"):
                 active_url_count = max(1, active_url_count)
+            if state.get("job_type") == "site_crawl" and status == "running":
+                active_url_count = 1
             if status in TERMINAL:
                 connection.commit()
                 return {"status": status, "stop_requested": bool(state.get("stop_requested")), "active_url_count": active_url_count}
@@ -856,6 +1078,8 @@ class JobStore:
                 else:
                     state["status"] = state["current_stage"] = "stopped"
                     state["completion_reason"] = "stop_requested"
+                    state["current_phase"] = "stopped"
+                    state["completed_at"] = now
                     connection.execute("UPDATE jobs SET status='stopped',state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
                     self._append_event(connection, job_id, "job_stopped", {"job_id": job_id, "status": "stopped", **self._state_summary(state)})
                     status = "stopped"
@@ -868,7 +1092,9 @@ class JobStore:
                     self._append_event(connection, job_id, "job_stopped", {"job_id": job_id, "status": "stopped", "reason": "stop_requested"})
                     status = "stopped"
                 else:
-                    if int(state.get("job_model_version", 3)) < 4:
+                    if state.get("job_type") == "site_crawl":
+                        state["current_stage"] = state["current_phase"] = "stopping"
+                    elif int(state.get("job_model_version", 3)) < 4:
                         state["current_stage"] = "stopping"
                     connection.execute("UPDATE jobs SET state_json=?,updated_at=? WHERE job_id=?", (self._json(state), now, job_id))
                     if not already:
@@ -1742,9 +1968,10 @@ class JobStore:
                 state["successful_page_count"] = int(state.get("successful_page_count", 0)) + 1
             state.pop("retry_at", None)
             state.pop("retry_stage", None)
-            state["failure_count"] = 0
-            state.pop("last_error", None)
-            state.pop("last_failure_stage", None)
+            if not permanent_failure:
+                state["failure_count"] = 0
+                state.pop("last_error", None)
+                state.pop("last_failure_stage", None)
             state["last_checkpoint_at"] = now
             compat_id = uuid.uuid4().hex
             connection.execute("UPDATE job_urls SET compat_decision_id=? WHERE job_id=? AND url=?", (compat_id, job_id, url))

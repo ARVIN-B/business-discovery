@@ -40,7 +40,7 @@ Idempotency-Key: <کلید ثابت برای همان Job محلی>
 
 رسیدن به ۱۰۰۰ شماره ممکن است چندین ساعت طول بکشد؛ timeout و تعداد reconnect مربوط به هر اتصال SSE را به‌عنوان سقف کل Job استفاده نکنید. پس از قطع SSE، با `Last-Event-ID` از همان رویداد ادامه دهید و تا وقتی Job در Business Discovery نهایی نشده یا کاربر آن را لغو نکرده، reconnect را با backoff ادامه دهید. محدودیت ثابت مثل «۵ بار reconnect و سپس شکست کل Job» برای این جریان مناسب نیست.
 
-فقط وقتی هدف یکتای Info Extractor به دست آمد یا کاربر لغو کرد، `/stop` را بفرستید. اگر status برابر `stopped` شد، `reason` و eventهای آخر را بررسی کنید؛ `failure_limit` یعنی چند خطای واقعیِ پیاپی، نه پایان عادی crawl یا خالی بودن یک صفحهٔ جست‌وجو. Timeout قابل‌بازیابی Firecrawl با checkpoint ادامه می‌یابد و نباید به‌تنهایی Job را در Info نهایی کند.
+فقط وقتی هدف یکتای Info Extractor به دست آمد یا کاربر لغو کرد، `/stop` را بفرستید. اگر status برابر `stopped` شد، `reason` و eventهای آخر را بررسی کنید؛ سقف خطای کلی ۶ است و پس از ۳ تلاش ناموفق برای یک URL، آن URL رد می‌شود و job ادامه پیدا می‌کند. `failure_limit` یعنی سقف خطاهای واقعی پر شده، نه پایان عادی crawl یا خالی بودن یک صفحهٔ جست‌وجو. Timeout قابل‌بازیابی Firecrawl با checkpoint ادامه می‌یابد و نباید به‌تنهایی Job را در Info نهایی کند.
 
 اگر فشار RAM بالا برود، سرویس شروع کار جدید را عقب می‌اندازد؛ Crawl فعالی که در Firecrawl ثبت شده لغو و از ابتدا ساخته نمی‌شود و با همان شناسه و checkpoint ادامه پیدا می‌کند. درخواست `/stop` برای Jobهای در حال اجرا و صف هم پشتیبانی می‌شود.
 
@@ -81,3 +81,7 @@ Info Extractor می‌تواند همچنان `keyword`، `province` و `count: 
 - `query_diagnostics`: `status`, `next_page`, `last_error`, `retry_at` و شمارنده‌های هر query
 
 پروژهٔ Business Discovery عبارت‌های فارسی را هم با محدودیت `site:.ir` و هم با fallback محلی می‌فرستد. دامنهٔ `.ir` پذیرفته می‌شود؛ دامنهٔ دیگر فقط وقتی پذیرفته می‌شود که عنوان یا snippet نتیجه، محدودهٔ درخواستی را به فارسی ذکر کند. پارامتر SearXNG به نام `language=en-US` فقط ترجیح زبان موتور جست‌وجو است؛ متن query انگلیسی نمی‌شود. پس از تغییر کد Business Discovery، سرویس آن باید از مسیر انتشار همان سرور به‌روزرسانی شود؛ این تغییر به migration دیتابیس Info Extractor نیاز ندارد.
+
+## Social Media site-crawl requests
+
+The optional `POST /v1/site-crawls` flow is separate from Info's request/result schema. It stores a site crawl as a typed job in the same SQLite queue, so Info and Social Media URL requests use one serialized Firecrawl worker. The new job's results and retention lifecycle are isolated by `job_id`; retries use a caller-stable `request_id`. Site crawl cancellation uses the returned `stop_url`, which points to the shared `/v1/jobs/{job_id}/stop` endpoint. See the [complete Social Media integration guide](SOCIAL_SITE_CRAWL_INTEGRATION.md) for payload and status/result contracts. No Info worker changes are required.

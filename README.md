@@ -107,6 +107,14 @@ The application supplies defaults; no `.env` edit is required unless you want to
 
 See [Info Extractor integration](doc/INFO_EXTRACTOR_INTEGRATION.md) for the remote service configuration, automatic event flow, cancellation, and search diagnostics.
 
+## Social Media Chatbot site-crawl queue
+
+The authenticated `POST /v1/site-crawls` endpoint adds a supplied public HTTPS URL to the same durable FIFO as `/v1/discover`. A single worker runs each task in turn; site pages and RAG text are stored separately from phone results. Info's discovery request and result contracts stay unchanged. Because the queue is shared, a long site crawl can delay later phone jobs until the crawl completes or retries.
+
+Each request has a stable `request_id` for idempotent retries. Poll `status_url` until `completed`, then download the complete same-site Markdown page set from `result_url`. The `stop_url` cancels a running crawl. Responses report `page_limit_reached` when the configured maximum page count was reached.
+
+See the complete Persian [Social Media site-crawl integration guide](doc/SOCIAL_SITE_CRAWL_INTEGRATION.md) for request examples, polling, results, cancellation, limits, and RAG indexing guidance. These settings are independent from Info's per-URL crawl limits: defaults are 500 pages, depth 8, and four hours per attempt.
+
 ## Tests
 
 Offline unit and integration tests:

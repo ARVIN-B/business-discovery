@@ -19,6 +19,8 @@ from .job_store import IdempotencyConflict, JobStore, TERMINAL
 from .memory_guard import MemoryGuard
 
 log = logging.getLogger("business_discovery.jobs")
+MAX_JOB_FAILURES = 6
+MAX_URL_CRAWL_ATTEMPTS = 3
 
 
 class JobManager:
@@ -44,6 +46,7 @@ class JobManager:
         memory_check_interval: int = 15,
         automatic_jobs: bool = True,
         search_min_interval_seconds: float = 12.0,
+        site_crawl_fn: Callable[..., Awaitable[dict]] | None = None,
     ):
         self.store = store
         self.search_fn = search_fn
@@ -64,6 +67,7 @@ class JobManager:
         self.memory_check_interval = max(1, int(memory_check_interval))
         self.automatic_jobs = bool(automatic_jobs)
         self.search_min_interval_seconds = max(1.0, float(search_min_interval_seconds))
+        self.site_crawl_fn = site_crawl_fn
         self.tasks: dict[str, asyncio.Task] = {}
         self.decision_events: dict[str, asyncio.Event] = {}
         self.queue_wakeup = asyncio.Event()
@@ -255,6 +259,170 @@ class JobManager:
         if created:
             self._spawn(actual_id)
         return self._public_state(record), created
+
+    def submit_site_crawl(
+        self, *, request_id: str, bot_id: str, url: str
+    ) -> tuple[dict, bool]:
+        """Queue a full website crawl in the same durable FIFO as Info discovery."""
+        if not self.automatic_jobs:
+            raise RuntimeError("Queued site crawls require automatic job processing")
+        self.store.cleanup_expired()
+        job_id = uuid.uuid4().hex
+        state = {
+            "schema_version": 3,
+            "job_model_version": 5,
+            "job_type": "site_crawl",
+            "job_id": job_id,
+            "request_id": request_id,
+            "bot_id": bot_id,
+            "url": url,
+            "status": "queued",
+            "current_stage": "queued",
+            "current_phase": "queued",
+            "attempt_count": 0,
+            "stop_requested": False,
+            "page_count": 0,
+            "created_at": time.time(),
+            "last_checkpoint_at": time.time(),
+        }
+        request_hash = hashlib.sha256(json.dumps(
+            {"job_type": "site_crawl", "request_id": request_id, "bot_id": bot_id, "url": url},
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode()).hexdigest()
+        actual_id, created = self.store.create(
+            job_id, state, request_hash, f"site-crawl:{request_id}"
+        )
+        record = self.store.get(actual_id)
+        if created:
+            self._spawn(actual_id)
+        return self._site_crawl_public_state(record), created
+
+    def site_crawl_status(self, job_id: str) -> dict | None:
+        record = self.store.get(job_id)
+        if not record or record["state"].get("job_type") != "site_crawl":
+            return None
+        return self._site_crawl_public_state(record)
+
+    def site_crawl_result(self, job_id: str) -> dict | None:
+        status = self.site_crawl_status(job_id)
+        if status is None:
+            return None
+        if status["status"] != "completed":
+            return {**status, "pages": None}
+        return {**status, "pages": self.store.site_crawl_pages(job_id) or []}
+
+    @staticmethod
+    def _site_crawl_public_state(record: dict) -> dict:
+        state = record["state"]
+        status = record["status"]
+        return {
+            "job_id": record["job_id"],
+            "request_id": state.get("request_id"),
+            "bot_id": state.get("bot_id"),
+            "url": state.get("url"),
+            "status": status,
+            "current_stage": state.get("current_stage"),
+            "page_count": int(state.get("page_count", 0)),
+            "page_limit_reached": state.get("page_limit_reached"),
+            "attempt_count": int(state.get("attempt_count", 0)),
+            "created_at": record["created_at"],
+            "updated_at": record["updated_at"],
+            "started_at": state.get("started_at"),
+            "completed_at": state.get("completed_at"),
+            "retry_at": state.get("retry_at"),
+            "error": state.get("last_error") if status == "failed" else None,
+            "reason": state.get("completion_reason"),
+            "stop_requested": bool(state.get("stop_requested")),
+            "status_url": f"/v1/site-crawls/{record['job_id']}",
+            "result_url": f"/v1/site-crawls/{record['job_id']}/result",
+            "stop_url": f"/v1/jobs/{record['job_id']}/stop",
+        }
+
+    async def _run_site_crawl_job(self, job_id: str) -> None:
+        if not self.store.claim(job_id):
+            return
+        record = self.store.get(job_id)
+        if not record:
+            return
+        crawl_task: asyncio.Task | None = None
+        stop_task: asyncio.Task | None = None
+        try:
+            if self.store.site_crawl_stop_requested(job_id):
+                self.store.complete_site_crawl(job_id, [])
+                return
+            if await self._defer_for_memory_pressure(job_id):
+                if self.store.site_crawl_stop_requested(job_id):
+                    self.store.complete_site_crawl(job_id, [])
+                return
+            if self.site_crawl_fn is None:
+                raise RuntimeError("Site crawl worker is not configured")
+            async def report_progress(page_count: int) -> None:
+                self.store.site_crawl_progress(job_id, page_count)
+
+            stop_event = self.decision_events.setdefault(job_id, asyncio.Event())
+            stop_event.clear()
+            if self.store.site_crawl_stop_requested(job_id):
+                self.store.complete_site_crawl(job_id, [])
+                return
+            crawl_task = asyncio.create_task(
+                self._run_site_crawl_worker(record, report_progress),
+                name=f"site-crawl-{job_id}",
+            )
+            stop_task = asyncio.create_task(stop_event.wait(), name=f"site-crawl-stop-{job_id}")
+            done, _ = await asyncio.wait({crawl_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+            if stop_task in done or self.store.site_crawl_stop_requested(job_id):
+                if not crawl_task.done():
+                    crawl_task.cancel()
+                await asyncio.gather(crawl_task, return_exceptions=True)
+                if self.store.site_crawl_stop_requested(job_id):
+                    self.store.complete_site_crawl(job_id, [])
+                return
+            result = await crawl_task
+            if self.store.site_crawl_stop_requested(job_id):
+                self.store.complete_site_crawl(job_id, [])
+                return
+            error = result.get("error")
+            pages = result.get("pages") or []
+            if error or not pages:
+                message = str(error)[:500] if error else "Site crawl returned no pages"
+                terminal = self.store.retry_site_crawl(
+                    job_id,
+                    message,
+                    retry_delay_seconds=30 * max(1, int(record["state"].get("attempt_count", 0)) + 1),
+                )
+                if not terminal:
+                    self.queue_wakeup.set()
+                return
+            self.store.complete_site_crawl(job_id, pages, page_limit_reached=bool(result.get("page_limit_reached")))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.exception("Queued site crawl failed for job %s", job_id)
+            terminal = self.store.retry_site_crawl(
+                job_id,
+                f"Site crawl worker failed ({type(exc).__name__})",
+                retry_delay_seconds=30 * max(1, int(record["state"].get("attempt_count", 0)) + 1),
+            )
+            if not terminal:
+                self.queue_wakeup.set()
+        finally:
+            if stop_task and not stop_task.done():
+                stop_task.cancel()
+            if crawl_task and not crawl_task.done():
+                crawl_task.cancel()
+            pending = [task for task in (crawl_task, stop_task) if task is not None]
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _run_site_crawl_worker(self, record: dict, report_progress) -> dict:
+        if self.site_crawl_fn is None:
+            raise RuntimeError("Site crawl worker is not configured")
+        async with self.site_semaphore:
+            return await self.site_crawl_fn(
+                str(record["state"].get("url", "")),
+                progress_callback=report_progress,
+            )
 
     def _public_state(self, record: dict) -> dict:
         if int(record["state"].get("job_model_version", 3)) >= 5:
@@ -451,6 +619,10 @@ class JobManager:
         return await self._wait_or_stop(job_id, delay) if delay else self._stop_requested(job_id)
 
     async def _run_auto_job(self, job_id: str) -> None:
+        initial = self.store.get(job_id)
+        if initial and initial["state"].get("job_type") == "site_crawl":
+            await self._run_site_crawl_job(job_id)
+            return
         try:
             if not self.store.claim(job_id):
                 return
@@ -514,9 +686,18 @@ class JobManager:
                                 )
                                 continue
                             failure = self.store.auto_record_failure(job_id, "crawling", error or "transient crawl failure",
+                                max_failures=MAX_JOB_FAILURES,
                                 retry_delay_seconds=max(1.0, float(result["retry_at"]) - time.time()))
                             if failure["terminal"]:
                                 return
+                            if int(candidate.get("attempt_count", 0)) >= MAX_URL_CRAWL_ATTEMPTS:
+                                log.warning(
+                                    "Skipping URL %s after %s failed crawl attempts",
+                                    candidate["url"], MAX_URL_CRAWL_ATTEMPTS,
+                                )
+                                self.store.auto_complete_url(
+                                    job_id, candidate["url"], error, permanent_failure=True,
+                                )
                             continue
                         self.store.auto_complete_url(job_id, candidate["url"], error,
                                                      permanent_failure=bool(result.get("permanent_failure")))
@@ -552,7 +733,9 @@ class JobManager:
             log.exception("Automatic discovery job %s failed", job_id)
             current = self.store.get(job_id)
             if current and current["status"] not in TERMINAL:
-                failure = self.store.auto_record_failure(job_id, "worker", str(exc), retry_delay_seconds=5)
+                failure = self.store.auto_record_failure(job_id, "worker", str(exc),
+                                                         max_failures=MAX_JOB_FAILURES,
+                                                         retry_delay_seconds=5)
                 if not failure["terminal"]:
                     self.queue_wakeup.set()
 
@@ -645,7 +828,9 @@ class JobManager:
                     failed_cycle = []
             self.store.auto_search_retry(job_id, query, str(exc), time.time() + delay,
                 getattr(exc, "http_status", None), diagnostics, next_query_index, failed_cycle)
-            failure = self.store.auto_record_failure(job_id, "searching", str(exc), retry_delay_seconds=delay)
+            failure = self.store.auto_record_failure(job_id, "searching", str(exc),
+                                                     max_failures=MAX_JOB_FAILURES,
+                                                     retry_delay_seconds=delay)
             if failure["terminal"]:
                 return
 

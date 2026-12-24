@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import secrets
+import socket
 import time
 from email.utils import parsedate_to_datetime
 from contextlib import asynccontextmanager
@@ -57,6 +58,11 @@ if not SEARXNG_ENGINES:
 JOB_DB_PATH = os.getenv("JOB_DB_PATH", "/opt/business-discovery/data/jobs.sqlite3")
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", str(7 * 24 * 60 * 60)))
 JOB_CLEANUP_INTERVAL = int(os.getenv("JOB_CLEANUP_INTERVAL", "3600"))
+SOCIAL_SITE_CRAWL_MAX_PAGES = min(5000, max(1, int(os.getenv("SOCIAL_SITE_CRAWL_MAX_PAGES", "500"))))
+SOCIAL_SITE_CRAWL_MAX_DEPTH = min(20, max(1, int(os.getenv("SOCIAL_SITE_CRAWL_MAX_DEPTH", "8"))))
+SOCIAL_SITE_CRAWL_TIMEOUT_SECONDS = min(
+    86_400, max(300, int(os.getenv("SOCIAL_SITE_CRAWL_TIMEOUT_SECONDS", "14400")))
+)
 
 MOBILE_RE = re.compile(
     r"(?<!\d)(?:(?:\+?98|0098)[\s().-]*)?0?9\d{2}[\s().-]*\d{3}[\s().-]*\d{4}(?!\d)"
@@ -73,6 +79,20 @@ class DiscoverRequest(BaseModel):
     @field_validator("keyword", "province")
     @classmethod
     def clean_text(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must not be blank")
+        return value
+
+
+class SiteCrawlRequest(BaseModel):
+    request_id: str = Field(min_length=1, max_length=200)
+    bot_id: str = Field(min_length=1, max_length=200)
+    url: str = Field(min_length=8, max_length=2000)
+
+    @field_validator("request_id", "bot_id", "url")
+    @classmethod
+    def clean_value(cls, value: str) -> str:
         value = value.strip()
         if not value:
             raise ValueError("must not be blank")
@@ -99,6 +119,7 @@ async def lifespan(app: FastAPI):
         search_queries_fn=search_queries_for_job,
         cleanup_interval=JOB_CLEANUP_INTERVAL,
         process_incremental_fn=process_site_incremental,
+        site_crawl_fn=process_site_knowledge_in_background,
         memory_guard=MemoryGuard(HOST_MEMORY_BUDGET_MB, MEMORY_AVAILABLE_FLOOR_MB),
         memory_check_interval=MEMORY_CHECK_INTERVAL_SECONDS,
         search_min_interval_seconds=SEARXNG_MIN_INTERVAL_SECONDS,
@@ -420,16 +441,30 @@ def extract_mobile_numbers(content: str) -> list[str]:
     return sorted(found)
 
 
-async def firecrawl_crawl(client: httpx.AsyncClient, site: dict) -> tuple[list[dict], str | None]:
+async def firecrawl_crawl(
+    client: httpx.AsyncClient,
+    site: dict,
+    *,
+    limit: int | None = None,
+    max_depth: int | None = None,
+    timeout_seconds: float | None = None,
+    formats: list[str] | None = None,
+    only_main_content: bool = False,
+    progress_callback=None,
+) -> tuple[list[dict], str | None]:
     job_id = None
     try:
         created = await client.post(
             f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl",
             json={
                 "url": site["url"],
-                "limit": MAX_CRAWL_PAGES,
-                "maxDiscoveryDepth": MAX_CRAWL_DEPTH,
-                "scrapeOptions": {"formats": ["markdown", "rawHtml"], "onlyMainContent": False, "timeout": 45000},
+                "limit": limit if limit is not None else MAX_CRAWL_PAGES,
+                "maxDiscoveryDepth": max_depth if max_depth is not None else MAX_CRAWL_DEPTH,
+                "scrapeOptions": {
+                    "formats": formats or ["markdown", "rawHtml"],
+                    "onlyMainContent": only_main_content,
+                    "timeout": 45000,
+                },
             },
             timeout=45,
         )
@@ -437,13 +472,17 @@ async def firecrawl_crawl(client: httpx.AsyncClient, site: dict) -> tuple[list[d
         job_id = created.json().get("id")
         if not job_id:
             return [], "Firecrawl did not return a crawl job id"
-        end = time.monotonic() + CRAWL_TIMEOUT
+        end = time.monotonic() + (timeout_seconds if timeout_seconds is not None else CRAWL_TIMEOUT)
         pages: list[dict] = []
         while time.monotonic() < end:
             response = await client.get(f"{FIRECRAWL_URL.rstrip('/')}/v2/crawl/{job_id}", timeout=30)
             response.raise_for_status()
             payload = response.json()
             pages = list(payload.get("data") or pages)
+            if progress_callback is not None:
+                completed = payload.get("completed")
+                progress = max(len(pages), completed if isinstance(completed, int) else 0)
+                await progress_callback(progress)
             status = payload.get("status")
             if status == "completed":
                 next_url = payload.get("next")
@@ -456,6 +495,8 @@ async def firecrawl_crawl(client: httpx.AsyncClient, site: dict) -> tuple[list[d
                     page_response.raise_for_status()
                     page_data = page_response.json()
                     pages.extend(page_data.get("data") or [])
+                    if progress_callback is not None:
+                        await progress_callback(len(pages))
                     next_url = page_data.get("next")
                 return pages, None
             if status in {"failed", "cancelled"}:
@@ -571,6 +612,50 @@ async def process_site(client: httpx.AsyncClient, site: dict, semaphore: asyncio
 async def process_site_in_background(site: dict, semaphore: asyncio.Semaphore) -> dict:
     async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10), follow_redirects=False) as client:
         return await process_site(client, site, semaphore)
+
+
+async def process_site_knowledge_in_background(
+    url: str,
+    *,
+    progress_callback=None,
+) -> dict:
+    """Return bounded, same-site Markdown pages for the Social Media RAG index."""
+    async with httpx.AsyncClient(timeout=httpx.Timeout(60, connect=10), follow_redirects=False) as client:
+        raw_pages, error = await firecrawl_crawl(
+            client,
+            {"url": url},
+            limit=SOCIAL_SITE_CRAWL_MAX_PAGES,
+            max_depth=SOCIAL_SITE_CRAWL_MAX_DEPTH,
+            timeout_seconds=SOCIAL_SITE_CRAWL_TIMEOUT_SECONDS,
+            formats=["markdown"],
+            only_main_content=True,
+            progress_callback=progress_callback,
+        )
+    if error:
+        return {"pages": [], "error": "Firecrawl did not complete the site crawl"}
+
+    root_domain = domain_of(url)
+    pages_by_url: dict[str, dict] = {}
+    for page in raw_pages:
+        source = page_source(page, url)
+        if not source or domain_of(source) != root_domain:
+            continue
+        metadata = page.get("metadata") or {}
+        markdown = str(page.get("markdown") or "").strip()
+        markdown = markdown[:200_000]
+        if not markdown:
+            continue
+        pages_by_url[source] = {
+            "url": source,
+            "title": str(metadata.get("title") or page.get("title") or "")[:500],
+            "description": str(metadata.get("description") or page.get("description") or "")[:2000],
+            "markdown": markdown,
+        }
+    return {
+        "pages": list(pages_by_url.values()),
+        "error": None,
+        "page_limit_reached": len(raw_pages) >= SOCIAL_SITE_CRAWL_MAX_PAGES,
+    }
 
 
 async def process_site_incremental(site: dict, job_id: str, store: JobStore, memory_guard: MemoryGuard,
@@ -850,6 +935,26 @@ def get_job_manager(request: Request) -> JobManager:
     return request.app.state.job_manager
 
 
+async def validate_site_crawl_url(value: str) -> str:
+    normalized = normalize_url(value)
+    parsed = urlsplit(normalized or "")
+    if not normalized or parsed.scheme != "https" or not parsed.hostname:
+        raise HTTPException(status_code=422, detail="A public HTTPS website URL is required")
+    try:
+        addresses = await asyncio.to_thread(
+            socket.getaddrinfo,
+            parsed.hostname,
+            parsed.port or 443,
+            type=socket.SOCK_STREAM,
+        )
+        resolved = {item[4][0] for item in addresses}
+        if not resolved or any(not ipaddress.ip_address(address).is_global for address in resolved):
+            raise ValueError("non-public address")
+    except (OSError, ValueError):
+        raise HTTPException(status_code=422, detail="Website host must resolve to public addresses")
+    return normalized
+
+
 @app.post("/v1/discover", status_code=202, dependencies=[Depends(require_key)])
 async def create_discovery_job(
     body: DiscoverRequest,
@@ -869,6 +974,50 @@ async def create_discovery_job(
         "stop_url": f"/v1/jobs/{job['job_id']}/stop",
     })
     return job
+
+
+@app.post("/v1/site-crawls", status_code=202, dependencies=[Depends(require_key)])
+async def create_site_crawl(
+    body: SiteCrawlRequest,
+    request: Request,
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key", max_length=200),
+):
+    if idempotency_key is not None and idempotency_key != body.request_id:
+        raise HTTPException(status_code=422, detail="Idempotency-Key must match request_id")
+    manager = get_job_manager(request)
+    safe_url = await validate_site_crawl_url(body.url)
+    try:
+        job, created = manager.submit_site_crawl(
+            request_id=body.request_id,
+            bot_id=body.bot_id,
+            url=safe_url,
+        )
+    except IdempotencyConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Site crawl queue is unavailable") from exc
+    return {**job, "created": created}
+
+
+@app.get("/v1/site-crawls/{job_id}", dependencies=[Depends(require_key)])
+async def get_site_crawl_status(job_id: str, request: Request):
+    status = get_job_manager(request).site_crawl_status(job_id)
+    if status is None:
+        raise HTTPException(status_code=404, detail="Site crawl job not found or expired")
+    return status
+
+
+@app.get("/v1/site-crawls/{job_id}/result", dependencies=[Depends(require_key)])
+async def get_site_crawl_result(job_id: str, request: Request):
+    result = get_job_manager(request).site_crawl_result(job_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Site crawl job not found or expired")
+    if result["status"] != "completed":
+        raise HTTPException(
+            status_code=409,
+            detail={"status": result["status"], "status_url": result["status_url"], "error": result.get("error")},
+        )
+    return result
 
 
 @app.post("/v1/jobs/{job_id}/stop", status_code=202, dependencies=[Depends(require_key)])
